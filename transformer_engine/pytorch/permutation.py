@@ -3,15 +3,18 @@
 # See LICENSE for license information.
 
 """MoE Permutation API"""
+
 import warnings
 from typing import Optional, Tuple
 import torch
 import transformer_engine_torch as tex
+from transformer_engine.pytorch import cutedsl_permutation
 from transformer_engine.pytorch.device import te_device_type
 import transformer_engine.pytorch.triton.permutation as triton_permutation
 from transformer_engine.pytorch.constants import TE_DType
 from transformer_engine.pytorch.quantized_tensor import (
     QuantizedTensor,
+    Quantizer,
     _quantized_tensor_passthrough_ops,
 )
 from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor
@@ -68,6 +71,10 @@ def moe_permute_index_map_forward(
         )
         index = index.to(torch.int32)
 
+    coop_out = cutedsl_permutation.try_moe_permute_index_map_fwd(inp, index, num_out_tokens)
+    if coop_out is not None:
+        return coop_out
+
     dtype = TE_DType[inp.dtype]
 
     topK = index.size(1)
@@ -123,6 +130,11 @@ def moe_permute_index_map_backward(
     topK: int,
 ) -> torch.Tensor:
     """Backward pass for MoE permute with index router map."""
+    coop_out = cutedsl_permutation.try_moe_permute_index_map_bwd(
+        grad_permuted_act, row_id_map, num_tokens, topK
+    )
+    if coop_out is not None:
+        return coop_out
     dtype = TE_DType[grad_permuted_act.dtype]
     act_grad = tex.moe_permute_bwd(
         grad_permuted_act, dtype, row_id_map, torch.empty(0), num_tokens, topK
@@ -193,6 +205,11 @@ def moe_unpermute_index_map_forward(
     """Forward pass for MoE unpermute with index router map."""
     if not inp.numel():
         return inp.clone()
+    coop_out = cutedsl_permutation.try_moe_unpermute_index_map_fwd(
+        inp, row_id_map, probs, num_tokens, topK
+    )
+    if coop_out is not None:
+        return coop_out
     dtype = TE_DType[inp.dtype]
     return tex.moe_unpermute_fwd(inp, dtype, row_id_map, probs, num_tokens, topK)
 
@@ -218,6 +235,11 @@ def moe_unpermute_index_map_backward(
     probs: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Backward pass for MoE unpermute with index router map."""
+    coop_out = cutedsl_permutation.try_moe_unpermute_index_map_bwd(
+        unpermuted_act_grad, fwd_input, row_id_map, probs
+    )
+    if coop_out is not None:
+        return coop_out
     dtype = TE_DType[unpermuted_act_grad.dtype]
     act_grad, prob_grad = tex.moe_unpermute_bwd(
         unpermuted_act_grad, fwd_input, dtype, row_id_map, probs
@@ -333,6 +355,12 @@ def moe_permute_mask_map_forward(
         f"moe_permute (mask map) requires num_out_tokens > 0, got {num_out_tokens}. "
         "Use int(routing_map.sum()) or num_tokens * top_k."
     )
+    coop_out = cutedsl_permutation.try_moe_permute_mask_map_fwd(
+        inp, routing_map, num_out_tokens, probs, pad_offsets
+    )
+    if coop_out is not None:
+        return coop_out
+
     num_tokens, hidden_size = inp.size()
     num_experts = routing_map.size(1)
 
@@ -487,6 +515,17 @@ def moe_permute_mask_map_backward(
     hidden_size: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Backward pass for MoE permute with mask router map."""
+    coop_out = cutedsl_permutation.try_moe_permute_mask_map_bwd(
+        permuted_act_grad,
+        permuted_probs_grad,
+        row_id_map,
+        pad_offsets,
+        num_tokens,
+        num_experts,
+        hidden_size,
+    )
+    if coop_out is not None:
+        return coop_out
     act_grad, probs_grad = triton_permutation.unpermute_with_mask_map(
         permuted_act_grad,
         row_id_map,
@@ -604,6 +643,17 @@ def moe_unpermute_mask_map_forward(
     assert not isinstance(
         inp, QuantizedTensor
     ), "The forward of moe_unpermute does not support FP8."
+    coop_out = cutedsl_permutation.try_moe_unpermute_mask_map_fwd(
+        inp,
+        row_id_map,
+        merging_probs,
+        num_tokens,
+        num_experts,
+        hidden_size,
+        pad_offsets,
+    )
+    if coop_out is not None:
+        return coop_out
     unpermuted_output, _ = triton_permutation.unpermute_with_mask_map(
         inp,
         row_id_map,
@@ -644,6 +694,19 @@ def moe_unpermute_mask_map_backward_with_probs(
     hidden_size: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Backward pass for MoE unpermute with merging probs."""
+    coop_out = cutedsl_permutation.try_moe_unpermute_mask_map_bwd_with_probs(
+        unpermuted_act_grad,
+        row_id_map,
+        fwd_input,
+        merging_probs,
+        pad_offsets,
+        num_tokens,
+        num_experts,
+        num_permuted_tokens,
+        hidden_size,
+    )
+    if coop_out is not None:
+        return coop_out
     act_grad, probs_grad = triton_permutation.unpermute_with_mask_map_bwd_with_merging_probs(
         unpermuted_act_grad,
         row_id_map,
@@ -695,6 +758,17 @@ def moe_unpermute_mask_map_backward_no_probs(
     hidden_size: int,
 ) -> torch.Tensor:
     """Backward pass for MoE unpermute without merging probs (permute grad back)."""
+    coop_out = cutedsl_permutation.try_moe_unpermute_mask_map_bwd_no_probs(
+        unpermuted_act_grad,
+        row_id_map,
+        pad_offsets,
+        num_tokens,
+        num_experts,
+        num_permuted_tokens,
+        hidden_size,
+    )
+    if coop_out is not None:
+        return coop_out
     # FP8 handling
     fp8 = isinstance(unpermuted_act_grad, QuantizedTensor)
     per_tensor_recipe = isinstance(unpermuted_act_grad, Float8Tensor)
@@ -895,6 +969,7 @@ def moe_permute(
     num_out_tokens: int,
     max_token_num: int = -1,
     map_type: str = "mask",
+    quantizer: Optional[Quantizer] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Permute the tokens based on the routing_map. Token with the same index will be grouped together.
@@ -922,15 +997,30 @@ def moe_permute(
         Type of the routing map tensor.
         Options are: 'mask', 'index'.
         Refer to `routing_map` for more details.
+    quantizer : Quantizer, optional
+        Optional quantizer (e.g. ``MXFP8Quantizer(rowwise=True, columnwise=False)``) to fuse
+        block-scaled quantization directly into token permutation without materializing an
+        intermediate expanded high-precision buffer.
     """
-    if isinstance(inp, QuantizedTensor) and torch.compiler.is_compiling():
+    if (
+        isinstance(inp, QuantizedTensor) or quantizer is not None
+    ) and torch.compiler.is_compiling():
         raise RuntimeError(
-            "moe_permute with quantized (FP8) input is not supported under torch.compile. "
+            "moe_permute with quantized (FP8) input/output is not supported under torch.compile. "
             "Please move quantization outside the compiled region."
         )
     if map_type == "index":
+        if quantizer is not None:
+            return cutedsl_permutation.moe_permute_and_quantize_index_map(
+                inp, routing_map, num_out_tokens, max_token_num, quantizer
+            )
         return torch.ops.te_moe.permute_index_map(inp, routing_map, num_out_tokens, max_token_num)
     if map_type == "mask":
+        if quantizer is not None:
+            output, row_id_map, _ = cutedsl_permutation.moe_permute_and_quantize_mask_map(
+                inp, routing_map, num_out_tokens, None, None, quantizer
+            )
+            return output, row_id_map
         output, row_id_map, _ = torch.ops.te_moe.permute_mask_map_fwd(
             inp, routing_map, num_out_tokens, None, None
         )
@@ -943,7 +1033,8 @@ def moe_permute_with_probs(
     probs: torch.Tensor,
     routing_map: torch.Tensor,
     num_out_tokens: int,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    quantizer: Optional[Quantizer] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Permute the tokens and probs based on the routing_map.
     Token with the same index will be grouped together.
@@ -964,12 +1055,22 @@ def moe_permute_with_probs(
     num_out_tokens : int
         Number of output tokens (rows in the permuted buffer). Must be > 0,
         e.g. int(routing_map.sum()) or num_tokens * top_k.
+    quantizer : Quantizer, optional
+        Optional quantizer (e.g. ``MXFP8Quantizer(rowwise=True, columnwise=False)``) to fuse
+        block-scaled quantization directly into token permutation.
     """
-    if isinstance(inp, QuantizedTensor) and torch.compiler.is_compiling():
+    if (
+        isinstance(inp, QuantizedTensor) or quantizer is not None
+    ) and torch.compiler.is_compiling():
         raise RuntimeError(
-            "moe_permute_with_probs with quantized (FP8) input is not supported under "
+            "moe_permute_with_probs with quantized (FP8) input/output is not supported under "
             "torch.compile. Please move quantization outside the compiled region."
         )
+    if quantizer is not None:
+        output, row_id_map, permuted_probs = cutedsl_permutation.moe_permute_and_quantize_mask_map(
+            inp, routing_map, num_out_tokens, probs, None, quantizer
+        )
+        return output, permuted_probs, row_id_map
     output, row_id_map, permuted_probs = torch.ops.te_moe.permute_mask_map_fwd(
         inp, routing_map, num_out_tokens, probs, None
     )
@@ -982,6 +1083,7 @@ def moe_permute_and_pad_with_probs(
     routing_map: torch.Tensor,
     tokens_per_expert: torch.Tensor,
     align_size: int,
+    quantizer: Optional[Quantizer] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """
     Permute the tokens and probs based on the routing_map.
@@ -1004,11 +1106,16 @@ def moe_permute_and_pad_with_probs(
         Tensor of shape `[num_experts]` containing actual token counts per expert.
     align_size : int
         the alignment size for the input tensor.
+    quantizer : Quantizer, optional
+        Optional quantizer (e.g. ``MXFP8Quantizer(rowwise=True, columnwise=False)``) to fuse
+        block-scaled quantization directly into padded token permutation.
     """
-    if isinstance(inp, QuantizedTensor) and torch.compiler.is_compiling():
+    if (
+        isinstance(inp, QuantizedTensor) or quantizer is not None
+    ) and torch.compiler.is_compiling():
         raise RuntimeError(
-            "moe_permute_and_pad_with_probs with quantized (FP8) input is not supported under "
-            "torch.compile. Please move quantization outside the compiled region."
+            "moe_permute_and_pad_with_probs with quantized (FP8) input/output is not supported "
+            "under torch.compile. Please move quantization outside the compiled region."
         )
     if tokens_per_expert is None:
         raise ValueError(
@@ -1017,24 +1124,20 @@ def moe_permute_and_pad_with_probs(
     if align_size <= 0:
         raise ValueError(f"align_size must be positive, got {align_size}.")
 
-    # Ensure tokens_per_expert is on the same device as input to avoid device transfers
-    if tokens_per_expert.device != inp.device:
-        tokens_per_expert = tokens_per_expert.to(inp.device)
-
-    # Calculate aligned token counts per expert
-    target_tokens_per_expert = (torch.ceil(tokens_per_expert / align_size) * align_size).long()
-
-    if torch.equal(tokens_per_expert, target_tokens_per_expert):
-        pad_offsets = None
-    else:
-        pad_lengths = target_tokens_per_expert - tokens_per_expert
-        cum_pad = torch.cumsum(pad_lengths, dim=0)
-        pad_offsets = torch.cat(
-            [torch.zeros(1, dtype=cum_pad.dtype, device=inp.device), cum_pad[:-1]]
+    target_tokens_per_expert, pad_offsets, total_padded_tokens = (
+        cutedsl_permutation.compute_aligned_padding_metadata(
+            tokens_per_expert, align_size, inp.device
         )
+    )
+
+    if quantizer is not None:
+        output, row_id_map, permuted_probs = cutedsl_permutation.moe_permute_and_quantize_mask_map(
+            inp, routing_map, total_padded_tokens, probs, pad_offsets, quantizer
+        )
+        return output, permuted_probs, row_id_map, pad_offsets, target_tokens_per_expert
 
     output, row_id_map, permuted_probs = torch.ops.te_moe.permute_mask_map_fwd(
-        inp, routing_map, target_tokens_per_expert.sum().item(), probs, pad_offsets
+        inp, routing_map, total_padded_tokens, probs, pad_offsets
     )
     return output, permuted_probs, row_id_map, pad_offsets, target_tokens_per_expert
 
