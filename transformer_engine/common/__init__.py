@@ -427,8 +427,18 @@ def _load_cuda_library(lib_name: str):
     """
     Load given shared library.
     Prioritize loading from system/toolkit
-    before checking python packages.
+    before checking python packages, except for NVRTC when no explicit
+    toolkit environment variable is set and a Python NVRTC wheel is installed
+    (keeping NVRTC aligned with wheel CUDA headers discovered by cuda-pathfinder).
     """
+
+    if lib_name == "nvrtc" and not any(
+        os.environ.get(env_var)
+        for env_var in ("NVRTC_HOME", "NVRTC_PATH", "CUDA_HOME", "CUDA_PATH")
+    ):
+        found, handle = _load_cuda_library_from_python(lib_name)
+        if found:
+            return False, handle
 
     # Attempt to locate library in system.
     found, handle = _load_cuda_library_from_system(lib_name)

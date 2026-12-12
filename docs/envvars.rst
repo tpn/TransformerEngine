@@ -146,6 +146,19 @@ General
                  Set to ``0`` to always use the CUDA C++ kernels.
                  NVFP4 stochastic rounding in the CuTeDSL kernels is experimental: it draws different random bits than the CUDA C++ kernels for the same seed. Set to ``0`` to keep the CUDA C++ results.
 
+.. envvar:: NVTE_ENABLE_COOP_CUTLASS
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``1``
+   :Description: Use ``cuda.coop.cutlass`` cooperative CuTeDSL kernels for MoE token
+                 permutation, unpermutation, aligned padding offset scans, and fused MXFP8
+                 permutation-quantization when available. Requires
+                 :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND` to be enabled,
+                 ``cuda-coop-cutlass``, ``nvidia-cutlass-dsl[cu13]>=4.9.0.dev1,<5``,
+                 and a CUDA 13 (13.1--13.4) NVRTC/nvJitLink toolchain. Falls back cleanly
+                 to standard CUDA C++ / Triton permutation kernels when unavailable or set
+                 to ``0``.
+
 .. envvar:: NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN
 
    :Type: ``str`` (``WARN`` or ``ERROR``)
