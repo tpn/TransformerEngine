@@ -13,6 +13,7 @@ hidden sizes 2048-8192).
 import argparse
 from importlib.metadata import version
 import json
+import os
 import time
 from typing import Callable, Dict, List, Tuple
 
@@ -23,11 +24,14 @@ from transformer_engine.common.CuTeDSL import coop_utils
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
 from transformer_engine.pytorch import (
     MXFP8Quantizer,
+    fused_moe_router_and_permute,
+    fused_router_gemm_topk_with_score_function,
     moe_permute,
     moe_permute_and_pad_with_probs,
     moe_permute_with_probs,
     moe_unpermute,
 )
+from transformer_engine.pytorch.router import fused_topk_with_score_function
 
 DEFAULT_SHAPES: List[Tuple[str, int, int, int, int, int]] = [
     # (label, num_tokens, num_experts, top_k, hidden_size, align_size)
@@ -107,6 +111,130 @@ def benchmark_shape(
         "H": hidden_size,
         "align": align_size,
     }
+
+    # 0. Tensor Core Fused MoE Router GEMM + Score + Top-K + coop.histogram (tcgen05 TMEM / warp.Mma)
+    router_w = torch.randn((num_experts, hidden_size), dtype=dtype, device="cuda") * 0.15
+    router_bias = torch.randn((num_experts,), dtype=torch.float32, device="cuda") * 0.02
+
+    def base_router_compact():
+        logits = torch.nn.functional.linear(x, router_w)
+        idx_buf = torch.empty((num_tokens, top_k), device="cuda", dtype=torch.int32)
+        p_dense, idx_out = fused_topk_with_score_function(
+            logits, top_k, False, None, None, 2.5, "sigmoid", router_bias, topk_indices=idx_buf
+        )
+        p_comp = torch.gather(p_dense, 1, idx_out.long())
+        tpe_out = torch.bincount(idx_out.reshape(-1), minlength=num_experts).to(torch.int32)
+        return p_comp, idx_out, tpe_out
+
+    def coop_router_compact():
+        return fused_router_gemm_topk_with_score_function(
+            x,
+            router_w,
+            top_k,
+            scaling_factor=2.5,
+            score_function="sigmoid",
+            expert_bias=router_bias,
+            compact_output=True,
+        )
+
+    def base_router_mask():
+        logits = torch.nn.functional.linear(x, router_w)
+        p_dense, rmap_out = fused_topk_with_score_function(
+            logits, top_k, False, None, None, 2.5, "sigmoid", router_bias
+        )
+        tpe_out = rmap_out.to(torch.int32).sum(dim=0)
+        return p_dense, rmap_out, tpe_out
+
+    def coop_router_mask():
+        return fused_router_gemm_topk_with_score_function(
+            x,
+            router_w,
+            top_k,
+            scaling_factor=2.5,
+            score_function="sigmoid",
+            expert_bias=router_bias,
+            compact_output=False,
+        )
+
+    with torch.no_grad():
+        coop_utils.set_coop_cutlass_enabled(True)
+        t_rc0 = time.perf_counter()
+        rc_p_got, rc_i_got, rc_tpe_got = coop_router_compact()
+        rm_p_got, rm_m_got, rm_tpe_got = coop_router_mask()
+        torch.cuda.synchronize()
+        row["router_tc_compile_ms"] = round((time.perf_counter() - t_rc0) * 1e3, 1)
+
+        # Validate against exact IEEE FP64->FP32 router reference (accounting for <1e-5 boundary ties)
+        logits_fp32_ref = (x.double() @ router_w.double().t()).float()
+        pr_fp32_ref, rm_fp32_ref = fused_topk_with_score_function(
+            logits_fp32_ref, top_k, False, None, None, 2.5, "sigmoid", router_bias
+        )
+        assert int(rm_m_got.sum().item()) == num_tokens * top_k
+        assert torch.equal(rm_tpe_got, rm_m_got.to(torch.int32).sum(dim=0))
+        assert torch.equal(rc_tpe_got, rm_tpe_got)
+        sel_ref = torch.sigmoid(logits_fp32_ref) + router_bias
+        got_score_sum = (sel_ref * rm_m_got.float()).sum(dim=-1)
+        ref_score_sum = (sel_ref * rm_fp32_ref.float()).sum(dim=-1)
+        torch.testing.assert_close(got_score_sum, ref_score_sum, rtol=1e-4, atol=2e-4)
+        exact_rows = (rm_m_got == rm_fp32_ref).all(dim=-1)
+        assert float(exact_rows.float().mean().item()) >= 0.98
+        torch.testing.assert_close(
+            rm_p_got[exact_rows], pr_fp32_ref[exact_rows].to(dtype), rtol=1e-2, atol=1e-3
+        )
+        del logits_fp32_ref, pr_fp32_ref, rm_fp32_ref, sel_ref, rc_p_got, rc_i_got
+
+        coop_utils.set_coop_cutlass_enabled(False)
+        rc_base_us = _time_cuda_us(base_router_compact, warmup=warmup, iters=iters)
+        rm_base_us = _time_cuda_us(base_router_mask, warmup=warmup, iters=iters)
+
+        coop_utils.set_coop_cutlass_enabled(True)
+        rc_coop_us = _time_cuda_us(coop_router_compact, warmup=warmup, iters=iters)
+        rm_coop_us = _time_cuda_us(coop_router_mask, warmup=warmup, iters=iters)
+
+        row["router_compact_base_us"] = round(rc_base_us, 1)
+        row["router_compact_coop_us"] = round(rc_coop_us, 1)
+        row["router_compact_speedup"] = round(rc_base_us / rc_coop_us, 2)
+        row["router_mask_base_us"] = round(rm_base_us, 1)
+        row["router_mask_coop_us"] = round(rm_coop_us, 1)
+        row["router_mask_speedup"] = round(rm_base_us / rm_coop_us, 2)
+
+        if check_mxfp8:
+            q_e2e = MXFP8Quantizer(
+                fp8_dtype=te.DType.kFloat8E4M3,
+                rowwise=True,
+                columnwise=False,
+            )
+            q_e2e.optimize_for_gemm = True
+
+            def base_e2e_mxfp8():
+                p_d, r_m, tpe_d = base_router_mask()
+                out_hp, p_p, rm_id, pad_o, _ = moe_permute_and_pad_with_probs(
+                    x, p_d, r_m, tpe_d, align_size
+                )
+                return q_e2e(out_hp), p_p, rm_id, pad_o
+
+            def coop_e2e_mxfp8():
+                return fused_moe_router_and_permute(
+                    x,
+                    router_w,
+                    topk=top_k,
+                    align_size=align_size,
+                    quantizer=q_e2e,
+                    score_function="sigmoid",
+                    scaling_factor=2.5,
+                    expert_bias=router_bias,
+                )
+
+            coop_utils.set_coop_cutlass_enabled(False)
+            e2e_base_us = _time_cuda_us(base_e2e_mxfp8, warmup=warmup, iters=iters)
+            coop_utils.set_coop_cutlass_enabled(True)
+            e2e_coop_us = _time_cuda_us(coop_e2e_mxfp8, warmup=warmup, iters=iters)
+            row["e2e_mxfp8_base_us"] = round(e2e_base_us, 1)
+            row["e2e_mxfp8_coop_us"] = round(e2e_coop_us, 1)
+            row["e2e_mxfp8_speedup"] = round(e2e_base_us / e2e_coop_us, 2)
+
+    del router_w, router_bias, rm_p_got, rm_m_got, rm_tpe_got, rc_tpe_got
+    torch.cuda.empty_cache()
 
     # 1. Fused Permute + Align-Pad + MXFP8 Quantization (with GEMM-swizzled scales)
     if check_mxfp8:
@@ -318,7 +446,14 @@ def main():
     parser.add_argument("--warmup", type=int, default=15)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--json-out", type=str, default="")
+    parser.add_argument(
+        "--respect-occupancy-threshold",
+        action="store_true",
+        help="Do not set NVTE_COOP_ROUTER_FORCE=1 when benchmarking E>=256 router shapes.",
+    )
     args = parser.parse_args()
+    if not args.respect_occupancy_threshold:
+        os.environ.setdefault("NVTE_COOP_ROUTER_FORCE", "1")
 
     ok, reason = coop_utils.is_coop_cutlass_available(return_reason=True)
     if not ok:
@@ -338,6 +473,9 @@ def main():
         "nvidia_cutlass_dsl": version("nvidia-cutlass-dsl"),
         "cuda_coop_cutlass": version("cuda-coop-cutlass"),
         "mxfp8_available": mxfp8_ok,
+        "router_tensor_core_backend": (
+            "tcgen05_tmem" if coop_utils.has_tcgen05_tmem() else "warp_mma"
+        ),
     }
     print("=== Hardware & Software Environment ===")
     for k, v in env_info.items():
@@ -368,12 +506,14 @@ def main():
         results.append(row)
         msg = (
             f"[{label:<28}] "
+            f"RouterTC: {row['router_compact_base_us']:5.1f}->{row['router_compact_coop_us']:5.1f}us ({row['router_compact_speedup']:.2f}x) | "
             f"MaskPadFwd: {row['mask_pad_fwd_base_us']:6.1f}->{row['mask_pad_fwd_coop_us']:6.1f}us ({row['mask_pad_fwd_speedup']:.2f}x) | "
             f"IdxBwd: {row['idx_unperm_bwd_base_us']:6.1f}->{row['idx_unperm_bwd_coop_us']:6.1f}us ({row['idx_unperm_bwd_speedup']:.2f}x)"
         )
         if mxfp8_ok:
             msg = (
                 f"[{label:<28}] "
+                f"E2E_TC+MXFP8: {row['e2e_mxfp8_base_us']:7.1f}->{row['e2e_mxfp8_coop_us']:6.1f}us ({row['e2e_mxfp8_speedup']:.2f}x) | "
                 f"PermPadMXFP8: {row['mxfp8_base_us']:6.1f}->{row['mxfp8_coop_us']:5.1f}us ({row['mxfp8_speedup']:.2f}x) | "
                 + msg.split("] ", 1)[1]
             )

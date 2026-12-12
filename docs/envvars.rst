@@ -159,6 +159,18 @@ General
                  to standard CUDA C++ / Triton permutation kernels when unavailable or set
                  to ``0``.
 
+.. envvar:: NVTE_COOP_ROUTER_AUTO_THRESHOLD
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``1``
+   :Description: Gate the fused Tensor Core + ``cuda.coop.cutlass`` MoE router GEMM
+                 (``fused_router_gemm_topk_with_score_function``) at wide expert counts
+                 (``num_experts >= 256``) on SM occupancy
+                 (``num_experts <= 128 or num_tokens <= 16 or num_tokens // 64 >= sm_count``),
+                 deferring under-occupied wide-expert batches to Split-K cuBLAS +
+                 ``fused_topk_with_score_function``. Set to ``0`` (or set
+                 ``NVTE_COOP_ROUTER_FORCE=1``) to always use the fused router kernel.
+
 .. envvar:: NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN
 
    :Type: ``str`` (``WARN`` or ``ERROR``)

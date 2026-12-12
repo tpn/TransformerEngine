@@ -65,6 +65,10 @@ from transformer_engine.pytorch.permutation import (
     moe_sort_chunks_by_index,
     moe_sort_chunks_by_index_with_probs,
 )
+from transformer_engine.pytorch.cutedsl_router import (
+    fused_moe_router_and_permute,
+    fused_router_gemm_topk_with_score_function,
+)
 from transformer_engine.pytorch.quantization import fp8_autocast
 from transformer_engine.pytorch.quantization import fp8_model_init
 from transformer_engine.pytorch.quantization import autocast

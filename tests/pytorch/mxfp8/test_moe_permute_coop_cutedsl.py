@@ -314,6 +314,203 @@ def test_non_mxfp8_quantizer_clean_fallback():
     assert torch.equal(p_probs, ref_p)
 
 
+@pytest.mark.skipif(not coop_available, reason=reason_for_no_coop)
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k,hidden_size",
+    [
+        (9, 128, 4, 512),  # small-batch 1-CTA/token coop.topk_max_pairs + coop.histogram
+        (71, 64, 2, 512),  # Top-2 Tensor Core router tier (K_BUCKET=4)
+        (97, 64, 6, 512),  # Tensor Core (tcgen05 TMEM on SM100/103/107, warp.Mma on SM120/121)
+        (131, 256, 8, 1024),  # DeepSeek-V3 256-expert tier with unaligned token count
+        (67, 512, 8, 512),  # 512-expert multi-subtile Tensor Core tier
+    ],
+)
+@pytest.mark.parametrize(
+    "score_function,use_pre_softmax,use_bias",
+    [
+        ("sigmoid", False, True),
+        ("softmax", True, False),
+        ("softmax", False, False),
+    ],
+)
+@pytest.mark.parametrize("compact_output", [False, True])
+def test_fused_tensor_core_router_gemm_topk_parity(
+    monkeypatch,
+    num_tokens,
+    num_experts,
+    top_k,
+    hidden_size,
+    score_function,
+    use_pre_softmax,
+    use_bias,
+    compact_output,
+):
+    """Verify Tensor Core + coop router GEMM forward/backward parity vs FP32 linear + TE router."""
+    from transformer_engine.pytorch.cutedsl_router import (
+        fused_router_gemm_topk_with_score_function,
+    )
+    from transformer_engine.pytorch.router import fused_topk_with_score_function
+
+    monkeypatch.setenv("NVTE_REPORT_COOP_FALLBACK", "ERROR")
+    monkeypatch.setenv("NVTE_COOP_ROUTER_FORCE", "1")
+
+    torch.manual_seed(1234 + num_tokens + num_experts)
+    scale = 2.5 if score_function == "sigmoid" else 1.0
+    tok_ref = (
+        (torch.randn((num_tokens, hidden_size), device="cuda", dtype=torch.bfloat16) * 0.2)
+        .detach()
+        .requires_grad_(True)
+    )
+    w_ref = (
+        (torch.randn((num_experts, hidden_size), device="cuda", dtype=torch.bfloat16) * 0.2)
+        .detach()
+        .requires_grad_(True)
+    )
+    tok_got = tok_ref.detach().clone().requires_grad_(True)
+    w_got = w_ref.detach().clone().requires_grad_(True)
+    bias = (
+        torch.randn((num_experts,), device="cuda", dtype=torch.float32) * 0.05 if use_bias else None
+    )
+    grad_dense = torch.randn((num_tokens, num_experts), device="cuda", dtype=torch.bfloat16)
+
+    logits_fp32 = (tok_ref.double() @ w_ref.double().t()).float()
+    if compact_output:
+        idx_buf = torch.empty((num_tokens, top_k), device="cuda", dtype=torch.int32)
+        probs_dense_ref, idx_ref = fused_topk_with_score_function(
+            logits_fp32,
+            top_k,
+            use_pre_softmax,
+            None,
+            None,
+            scale,
+            score_function,
+            bias,
+            topk_indices=idx_buf,
+        )
+        probs_ref = torch.gather(probs_dense_ref, 1, idx_ref.long()).to(torch.bfloat16)
+        grad_ref = torch.gather(grad_dense, 1, idx_ref.long())
+    else:
+        probs_f32_ref, rmap_ref = fused_topk_with_score_function(
+            logits_fp32,
+            top_k,
+            use_pre_softmax,
+            None,
+            None,
+            scale,
+            score_function,
+            bias,
+        )
+        probs_ref = probs_f32_ref.to(torch.bfloat16)
+        grad_ref = grad_dense
+
+    probs_ref.backward(grad_ref)
+
+    probs_got, rout_got, tpe_got = fused_router_gemm_topk_with_score_function(
+        tok_got,
+        w_got,
+        top_k,
+        use_pre_softmax=use_pre_softmax,
+        scaling_factor=scale,
+        score_function=score_function,
+        expert_bias=bias,
+        compact_output=compact_output,
+    )
+    grad_got = torch.gather(grad_dense, 1, rout_got.long()) if compact_output else grad_dense
+    probs_got.backward(grad_got)
+
+    if compact_output:
+        got_sorted = rout_got.sort(dim=-1).values
+        ref_sorted = idx_ref.sort(dim=-1).values
+        assert torch.equal(
+            tpe_got, torch.bincount(rout_got.reshape(-1), minlength=num_experts).to(torch.int32)
+        )
+        exact_rows = (got_sorted == ref_sorted).all(dim=-1)
+        assert float(exact_rows.float().mean().item()) >= 0.98
+        ord_got = rout_got[exact_rows].argsort(dim=-1)
+        ord_ref = idx_ref[exact_rows].argsort(dim=-1)
+        torch.testing.assert_close(
+            torch.gather(probs_got[exact_rows], 1, ord_got),
+            torch.gather(probs_ref[exact_rows], 1, ord_ref),
+            rtol=1e-2,
+            atol=1e-3,
+        )
+    else:
+        assert int(rout_got.sum().item()) == num_tokens * top_k
+        assert torch.equal(tpe_got, rout_got.to(torch.int32).sum(dim=0))
+        exact_rows = (rout_got == rmap_ref).all(dim=-1)
+        assert float(exact_rows.float().mean().item()) >= 0.98
+        torch.testing.assert_close(
+            probs_got[exact_rows], probs_ref[exact_rows], rtol=1e-2, atol=1e-3
+        )
+
+    torch.testing.assert_close(
+        tok_got.grad[exact_rows], tok_ref.grad[exact_rows], rtol=2e-2, atol=2e-3
+    )
+    if bool(exact_rows.all().item()):
+        torch.testing.assert_close(w_got.grad, w_ref.grad, rtol=2e-2, atol=2e-3)
+
+
+@pytest.mark.skipif(not coop_available, reason=reason_for_no_coop)
+def test_aot_tcgen05_tmem_router_compilation_and_end_to_end_mxfp8():
+    """Verify tcgen05 + TMEM AOT compilation (sm_100a, sm_103a, sm_103f) and E2E MXFP8 dispatch."""
+    from transformer_engine.common.CuTeDSL.router import get_compiled_fused_router_gemm
+    from transformer_engine.pytorch.cutedsl_router import fused_moe_router_and_permute
+    from transformer_engine.pytorch.router import fused_topk_with_score_function
+
+    for arch in ("sm_100a", "sm_103a", "sm_103f"):
+        fn_tc = get_compiled_fused_router_gemm(
+            "bfloat16",
+            "bfloat16",
+            "float32",
+            256,
+            8,
+            "sigmoid",
+            True,
+            True,
+            False,
+            True,
+            arch_override=arch,
+        )
+        assert fn_tc is not None
+
+    if device_compute_capability()[0] < 10:
+        return
+
+    torch.manual_seed(77)
+    tok = torch.randn((192, 512), device="cuda", dtype=torch.bfloat16) * 0.2
+    w = torch.randn((64, 512), device="cuda", dtype=torch.bfloat16) * 0.2
+    bias = torch.randn((64,), device="cuda", dtype=torch.float32) * 0.05
+    q = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    q.optimize_for_gemm = True
+
+    with torch.no_grad():
+        perm_q, pprobs, _, pad_off, tpe, _ = fused_moe_router_and_permute(
+            tok,
+            w,
+            topk=6,
+            align_size=128,
+            quantizer=q,
+            score_function="sigmoid",
+            scaling_factor=2.5,
+            expert_bias=bias,
+        )
+        logits_r = (tok.double() @ w.double().t()).float()
+        pr_r, rm_r = fused_topk_with_score_function(
+            logits_r, 6, False, None, None, 2.5, "sigmoid", bias
+        )
+        tpe_r = rm_r.to(torch.int32).sum(dim=0)
+        perm_hp, pprobs_r, _, pad_off_r, _ = moe_permute_and_pad_with_probs(
+            tok, pr_r.to(torch.bfloat16), rm_r, tpe_r, align_size=128
+        )
+        perm_q_r = q(perm_hp)
+
+        assert torch.equal(tpe, tpe_r)
+        assert torch.equal(pad_off, pad_off_r)
+        assert torch.equal(perm_q._rowwise_data, perm_q_r._rowwise_data)
+        assert torch.equal(perm_q._rowwise_scale_inv, perm_q_r._rowwise_scale_inv)
+        torch.testing.assert_close(pprobs, pprobs_r, rtol=1e-2, atol=1e-3)
+
+
 def test_toolchain_gating_and_missing_package_fallback():
     """Verify graceful fallback when cuda.coop.cutlass is absent, disabled, or on CUDA 12."""
     script = textwrap.dedent("""
@@ -446,3 +643,62 @@ def test_index_map_expert_1023_sentinels_010_fallback_and_multistream(monkeypatc
     with torch.cuda.stream(s2):
         ws2 = perm_mod._get_ws(torch.device("cuda"))
     assert ws1 is not ws2
+
+
+@pytest.mark.skipif(not coop_available, reason=reason_for_no_coop)
+def test_router_occupancy_auto_threshold_gating(monkeypatch):
+    """Verify default E <= 128 or T <= 16 or T // 64 >= sm_count router occupancy gate,
+    that diagnostic reporting does not override occupancy gating, and that PyPI 0.1.0
+    histogram fallback compiles both tcgen05 (AOT) and active WarpMMA/tcgen05 routers.
+    """
+    from transformer_engine.common.CuTeDSL.router import fused_router_gemm as rg_mod
+    from transformer_engine.pytorch.cutedsl_router import (
+        can_use_fused_router_gemm,
+        fused_router_gemm_topk_with_score_function,
+    )
+
+    monkeypatch.delenv("NVTE_REPORT_COOP_FALLBACK", raising=False)
+    monkeypatch.delenv("NVTE_COOP_ROUTER_FORCE", raising=False)
+    monkeypatch.setenv("NVTE_COOP_ROUTER_AUTO_THRESHOLD", "1")
+
+    sm_count = int(torch.cuda.get_device_properties("cuda").multi_processor_count)
+    w_128 = torch.randn((128, 512), device="cuda", dtype=torch.bfloat16)
+    w_256 = torch.randn((256, 512), device="cuda", dtype=torch.bfloat16)
+
+    tok_mid = torch.randn((64, 512), device="cuda", dtype=torch.bfloat16)
+    tok_small = torch.randn((16, 512), device="cuda", dtype=torch.bfloat16)
+    tok_large = torch.randn((sm_count * 64, 512), device="cuda", dtype=torch.bfloat16)
+
+    assert can_use_fused_router_gemm(tok_mid, w_128, topk=8, score_function="sigmoid")
+    assert can_use_fused_router_gemm(tok_small, w_256, topk=8, score_function="sigmoid")
+    assert can_use_fused_router_gemm(tok_large, w_256, topk=8, score_function="sigmoid")
+    if sm_count > 1:
+        assert not can_use_fused_router_gemm(tok_mid, w_256, topk=8, score_function="sigmoid")
+        # Diagnostic reporting must NOT force dispatch when occupancy gating declines.
+        monkeypatch.setenv("NVTE_REPORT_COOP_FALLBACK", "ERROR")
+        assert not can_use_fused_router_gemm(tok_mid, w_256, topk=8, score_function="sigmoid")
+        monkeypatch.setenv("NVTE_COOP_ROUTER_FORCE", "1")
+        assert can_use_fused_router_gemm(tok_mid, w_256, topk=8, score_function="sigmoid")
+
+    # Verify PyPI 0.1.0 (_HAS_HISTOGRAM_COMPOSITE=False) compiles sm_100a tcgen05 AOT and runs live.
+    monkeypatch.setattr(rg_mod, "_HAS_HISTOGRAM_COMPOSITE", False)
+    fn_tc_010 = rg_mod.get_compiled_fused_router_gemm(
+        "bfloat16",
+        "bfloat16",
+        "float32",
+        256,
+        8,
+        "sigmoid",
+        True,
+        True,
+        False,
+        True,
+        arch_override="sm_100a",
+        use_hist_composite=False,
+    )
+    assert fn_tc_010 is not None
+    probs, rout, tpe = fused_router_gemm_topk_with_score_function(
+        tok_mid, w_128, 8, score_function="sigmoid", compact_output=True
+    )
+    assert int(tpe.sum().item()) == 64 * 8
+    assert probs.shape == (64, 8) and rout.shape == (64, 8)
