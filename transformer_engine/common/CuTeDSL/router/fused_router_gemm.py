@@ -10,7 +10,8 @@ Architecture dispatch:
   on-chip Tensor Memory (TMEM) via ``tcgen05.MmaF16BF16Op`` + 16-byte ``cp.async.cg`` swizzled
   SMEM loads, pulls FP32 logits out via ``tcgen05.Ld16x32bx2Op`` (``LDTM``), and fuses score
   evaluation (``coop.reduce``), Top-K selection (``coop.merge_sort_pairs``), and CTA-wide
-  ``tokens_per_expert`` accumulation (``coop.histogram_init`` + ``coop.histogram_composite``)
+  ``tokens_per_expert`` accumulation (``coop.histogram_init`` + ``coop.histogram_composite``,
+  with automatic ``coop.histogram`` fallback on PyPI ``cuda-coop-cutlass==0.1.0``)
   without materializing ``[T, E]`` logits in HBM.
 - Workstation / Spark Blackwell & Hopper (SM 12.0 RTX 5080 / RTX PRO 6000, SM 12.1 DGX Spark GB10,
   SM 9.0): Uses ``cute.nvgpu.warp.MmaF16BF16Op`` Tensor Core mainloop with the identical
@@ -38,6 +39,10 @@ import cuda.coop.cutlass as coop
 
 from transformer_engine.common.CuTeDSL.activations import exp, sigmoid
 from transformer_engine.common.CuTeDSL.coop_utils import get_cute_compile_options
+
+_HAS_HISTOGRAM_COMPOSITE = hasattr(coop, "histogram_init") and hasattr(
+    coop, "histogram_composite"
+)
 
 _DTYPE_MAP = {
     "bfloat16": cutlass.BFloat16,
@@ -216,6 +221,7 @@ def _build_fused_router_gemm_launcher(
     COMPACT_OUTPUT: bool,
     SAVE_INTERMEDIATE: bool,
     USE_TCGEN05: bool,
+    USE_HIST_COMPOSITE: bool = True,
 ):
     """Construct a specialized Tensor Core + cuda.coop.cutlass MoE router launcher."""
     BLOCK_THREADS = 128
@@ -638,7 +644,13 @@ def _build_fused_router_gemm_launcher(
             )
 
             block = coop.this_block()
-            s_counts = coop.histogram_init(block, bins=HIST_BINS)
+            if cutlass.const_expr(USE_HIST_COMPOSITE):
+                s_counts = coop.histogram_init(block, bins=HIST_BINS)
+            else:
+                hist_scratch = coop.TempStorage()
+                acc_counts = coop.ThreadData(BINS_PER_THREAD, Int32)
+                for b_idx in cutlass.range_constexpr(BINS_PER_THREAD):
+                    acc_counts[b_idx] = Int32(0)
 
             for rp in cutlass.range_constexpr(NUM_ROW_PASSES):
                 r_start = rp * ROWS_PER_PASS
@@ -690,7 +702,19 @@ def _build_fused_router_gemm_launcher(
                                 flat // K_BUCKET, flat % K_BUCKET
                             ]
                     td_samples[s_idx] = sample_bin
-                coop.histogram_composite(block, td_samples, s_counts)
+                if cutlass.const_expr(USE_HIST_COMPOSITE):
+                    coop.histogram_composite(block, td_samples, s_counts)
+                else:
+                    pass_counts = coop.histogram(
+                        block,
+                        td_samples,
+                        bins=HIST_BINS,
+                        bins_per_thread=BINS_PER_THREAD,
+                        temp_storage=hist_scratch,
+                    )
+                    for b_idx in cutlass.range_constexpr(BINS_PER_THREAD):
+                        acc_counts[b_idx] = acc_counts[b_idx] + pass_counts[b_idx]
+                    cute.arch.sync_threads()
 
             cute.arch.fence_view_async_tmem_load()
             tmem.free(tptr)
@@ -698,7 +722,10 @@ def _build_fused_router_gemm_launcher(
             for b_idx in cutlass.range_constexpr(BINS_PER_THREAD):
                 bin_id = tid + b_idx * BLOCK_THREADS
                 if bin_id < num_experts:
-                    cnt = s_counts[bin_id]
+                    if cutlass.const_expr(USE_HIST_COMPOSITE):
+                        cnt = s_counts[bin_id]
+                    else:
+                        cnt = acc_counts[b_idx]
                     if cnt > 0:
                         _atomic_add_i32(mTokensPerExpert.iterator + bin_id, cnt)
 
@@ -984,18 +1011,29 @@ def _build_fused_router_gemm_launcher(
         cute.arch.sync_threads()
 
         block = coop.this_block()
-        s_counts = coop.histogram_init(block, bins=HIST_BINS)
         td_samples = coop.ThreadData(SAMPLES_PER_PASS_THREAD, Int32)
         for s_idx in cutlass.range_constexpr(SAMPLES_PER_PASS_THREAD):
             flat = tid * SAMPLES_PER_PASS_THREAD + s_idx
             td_samples[s_idx] = sSelectedEids[flat // K_BUCKET, flat % K_BUCKET]
-        coop.histogram_composite(block, td_samples, s_counts)
-        for b_idx in cutlass.range_constexpr(BINS_PER_THREAD):
-            bin_id = tid + b_idx * BLOCK_THREADS
-            if bin_id < num_experts:
-                cnt = s_counts[bin_id]
-                if cnt > 0:
-                    _atomic_add_i32(mTokensPerExpert.iterator + bin_id, cnt)
+        if cutlass.const_expr(USE_HIST_COMPOSITE):
+            s_counts = coop.histogram_init(block, bins=HIST_BINS)
+            coop.histogram_composite(block, td_samples, s_counts)
+            for b_idx in cutlass.range_constexpr(BINS_PER_THREAD):
+                bin_id = tid + b_idx * BLOCK_THREADS
+                if bin_id < num_experts:
+                    cnt = s_counts[bin_id]
+                    if cnt > 0:
+                        _atomic_add_i32(mTokensPerExpert.iterator + bin_id, cnt)
+        else:
+            tile_counts = coop.histogram(
+                block, td_samples, bins=HIST_BINS, bins_per_thread=BINS_PER_THREAD
+            )
+            for b_idx in cutlass.range_constexpr(BINS_PER_THREAD):
+                bin_id = tid + b_idx * BLOCK_THREADS
+                if bin_id < num_experts:
+                    cnt = tile_counts[b_idx]
+                    if cnt > 0:
+                        _atomic_add_i32(mTokensPerExpert.iterator + bin_id, cnt)
 
     @cute.jit
     def _launch_warp_mma_router(
@@ -1043,7 +1081,7 @@ def _build_fused_router_gemm_launcher(
 
 
 @functools.lru_cache(maxsize=64)
-def get_compiled_fused_router_gemm(
+def _get_compiled_fused_router_gemm_cached(
     in_dtype_str: str,
     prob_dtype_str: str,
     bias_dtype_str: str,
@@ -1054,9 +1092,9 @@ def get_compiled_fused_router_gemm(
     compact_output: bool,
     save_intermediate: bool,
     use_tcgen05: bool,
+    use_hist_composite: bool,
     arch_override: Optional[str] = None,
 ):
-    """Compile and cache the Tensor Core + cuda.coop.cutlass fused MoE router GEMM kernel."""
     IN_DTYPE = _DTYPE_MAP[in_dtype_str]
     PROB_DTYPE = _DTYPE_MAP[prob_dtype_str]
     BIAS_DTYPE = _DTYPE_MAP[bias_dtype_str]
@@ -1072,6 +1110,7 @@ def get_compiled_fused_router_gemm(
         compact_output,
         save_intermediate,
         use_tcgen05,
+        use_hist_composite,
     )
 
     n_tok = cute.sym_int()
@@ -1101,6 +1140,42 @@ def get_compiled_fused_router_gemm(
         options=get_cute_compile_options(arch_override=arch_override),
     )
     return _unwrap_tvm_ffi(compiled)
+
+
+def get_compiled_fused_router_gemm(
+    in_dtype_str: str,
+    prob_dtype_str: str,
+    bias_dtype_str: str,
+    e_tier: int,
+    k_bucket: int,
+    score_mode: str,
+    has_bias: bool,
+    compact_output: bool,
+    save_intermediate: bool,
+    use_tcgen05: bool,
+    arch_override: Optional[str] = None,
+    use_hist_composite: Optional[bool] = None,
+):
+    """Compile and cache the Tensor Core + cuda.coop.cutlass fused MoE router GEMM kernel."""
+    use_hc = (
+        bool(_HAS_HISTOGRAM_COMPOSITE)
+        if use_hist_composite is None
+        else bool(use_hist_composite)
+    )
+    return _get_compiled_fused_router_gemm_cached(
+        in_dtype_str,
+        prob_dtype_str,
+        bias_dtype_str,
+        e_tier,
+        k_bucket,
+        score_mode,
+        has_bias,
+        compact_output,
+        save_intermediate,
+        use_tcgen05,
+        use_hc,
+        arch_override=arch_override,
+    )
 
 
 # =============================================================================

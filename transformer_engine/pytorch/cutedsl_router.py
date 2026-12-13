@@ -48,8 +48,6 @@ def _passes_router_occupancy_threshold(
         return True
     if os.environ.get("NVTE_COOP_ROUTER_FORCE", "0") == "1":
         return True
-    if os.environ.get("NVTE_REPORT_COOP_FALLBACK", "") == "ERROR":
-        return True
     if os.environ.get("NVTE_COOP_ROUTER_AUTO_THRESHOLD", "1") == "0":
         return True
     sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)

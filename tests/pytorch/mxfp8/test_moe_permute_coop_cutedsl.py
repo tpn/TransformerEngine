@@ -697,8 +697,11 @@ def test_router_occupancy_auto_threshold_gating(monkeypatch):
         use_hist_composite=False,
     )
     assert fn_tc_010 is not None
-    probs, rout, tpe = fused_router_gemm_topk_with_score_function(
-        tok_mid, w_128, 8, score_function="sigmoid", compact_output=True
-    )
-    assert int(tpe.sum().item()) == 64 * 8
-    assert probs.shape == (64, 8) and rout.shape == (64, 8)
+    monkeypatch.setenv("NVTE_COOP_ROUTER_FORCE", "1")
+    for w_cur, n_exp in ((w_128, 128), (w_256, 256)):
+        probs, rout, tpe = fused_router_gemm_topk_with_score_function(
+            tok_mid, w_cur, 8, score_function="sigmoid", compact_output=True
+        )
+        expected_tpe = torch.bincount(rout.reshape(-1), minlength=n_exp).to(torch.int32)
+        assert torch.equal(tpe, expected_tpe)
+        assert probs.shape == (64, 8) and rout.shape == (64, 8)
