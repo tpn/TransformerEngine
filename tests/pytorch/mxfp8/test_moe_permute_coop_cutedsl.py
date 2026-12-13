@@ -372,3 +372,77 @@ def test_toolchain_gating_and_missing_package_fallback():
             res.returncode == 0
         ), f"Mode {mode} failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         assert f"FALLBACK_OK: {mode}" in res.stdout
+
+
+@pytest.mark.skipif(not coop_available, reason=reason_for_no_coop)
+def test_index_map_expert_1023_sentinels_010_fallback_and_multistream(monkeypatch):
+    """Regression test for expert ID 1023 vs -1 sentinel collision, capacity truncation,
+    large positive sentinels across both sides of 8,192 routes, PyPI 0.1.0 histogram
+    fallback, and per-stream workspace isolation.
+    """
+    from transformer_engine.common.CuTeDSL.permutation import metadata as meta_mod
+    from transformer_engine.pytorch import cutedsl_permutation as perm_mod
+
+    monkeypatch.setenv("NVTE_REPORT_COOP_FALLBACK", "ERROR")
+
+    # 1. Exact counterexample: [[-1], [1023]] with num_out_tokens=1 must keep expert 1023.
+    x2 = torch.tensor([[10.0] * 32, [20.0] * 32], dtype=torch.bfloat16, device="cuda")
+    idx2 = torch.tensor([[-1], [1023]], dtype=torch.int32, device="cuda")
+    coop_utils.set_coop_cutlass_enabled(False)
+    perm_ref, rm_ref = moe_permute(x2, idx2, num_out_tokens=1, map_type="index")
+    coop_utils.set_coop_cutlass_enabled(True)
+    perm_got, rm_got = moe_permute(x2, idx2, num_out_tokens=1, map_type="index")
+    assert torch.equal(rm_got, rm_ref)
+    assert torch.equal(perm_got, perm_ref)
+    assert int(rm_got[1].item()) == 0 and int(rm_got[0].item()) == -1
+
+    # 2. Both sides of 8,192 routes with expert 1023, -1, and positive capacity sentinels (5000),
+    # plus PyPI 0.1.0 (_HAS_HISTOGRAM_COMPOSITE=False) multi-CTA histogram fallback.
+    for use_hc in (True, False):
+        if use_hc and not meta_mod._HAS_HISTOGRAM_COMPOSITE:
+            continue
+        monkeypatch.setattr(meta_mod, "_HAS_HISTOGRAM_COMPOSITE", use_hc)
+        for num_tokens, top_k, inject_large_pos, expect_coop_direct in (
+            (512, 8, True, True),  # 4,096 routes (single-CTA 32-bit unsigned radix sort)
+            (1280, 8, False, True),  # 10,240 routes (multi-CTA 1024-expert + -1)
+            (1280, 8, True, False),  # 10,240 routes with ID >= 1024 -> overflow fallback to native
+        ):
+            torch.manual_seed(900 + num_tokens + int(inject_large_pos))
+            indices = torch.randint(0, 1024, (num_tokens, top_k), dtype=torch.int32, device="cuda")
+            indices[0, 0] = -1
+            indices[1, 0] = 1023
+            indices.view(-1)[::31] = -1
+            if inject_large_pos:
+                indices.view(-1)[5::97] = 5000
+            x = torch.randn((num_tokens, 64), dtype=torch.bfloat16, device="cuda")
+            num_out = num_tokens * top_k - 37
+
+            direct_map = perm_mod._build_index_row_id_map(
+                indices,
+                num_tokens,
+                top_k,
+                num_out,
+                perm_mod._get_ws(x.device),
+                torch.cuda.current_stream(x.device).cuda_stream,
+            )
+            assert (direct_map is not None) is expect_coop_direct
+
+            coop_utils.set_coop_cutlass_enabled(False)
+            p_ref, r_ref = moe_permute(x, indices, num_out_tokens=num_out, map_type="index")
+            coop_utils.set_coop_cutlass_enabled(True)
+            p_got, r_got = moe_permute(x, indices, num_out_tokens=num_out, map_type="index")
+
+            if expect_coop_direct:
+                assert torch.equal(direct_map, r_ref)
+            assert torch.equal(r_got, r_ref)
+            valid = r_ref[r_ref >= 0]
+            assert torch.equal(p_got[valid], p_ref[valid])
+
+    # 3. Multi-stream workspace isolation.
+    s1 = torch.cuda.Stream()
+    s2 = torch.cuda.Stream()
+    with torch.cuda.stream(s1):
+        ws1 = perm_mod._get_ws(torch.device("cuda"))
+    with torch.cuda.stream(s2):
+        ws2 = perm_mod._get_ws(torch.device("cuda"))
+    assert ws1 is not ws2

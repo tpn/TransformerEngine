@@ -33,7 +33,7 @@ _FP8_DTYPE_TO_STR = {
     DType.kFloat8E5M2: "Float8E5M2",
 }
 
-_IDX_MAX_SUPPORTED_EXPERTS = 1023
+_IDX_MAX_SUPPORTED_EXPERTS = 1024
 
 
 class _DeviceWorkspace:
@@ -83,15 +83,20 @@ class _DeviceWorkspace:
         return t
 
 
-_WORKSPACES: Dict[int, _DeviceWorkspace] = {}
+_WORKSPACES: Dict[Tuple[int, int], _DeviceWorkspace] = {}
 
 
 def _get_ws(device: torch.device) -> _DeviceWorkspace:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    ws = _WORKSPACES.get(idx)
+    dev = torch.device("cuda", idx)
+    if torch.cuda.is_current_stream_capturing():
+        return _DeviceWorkspace(dev)
+    stream_id = int(torch.cuda.current_stream(dev).cuda_stream)
+    key = (idx, stream_id)
+    ws = _WORKSPACES.get(key)
     if ws is None:
-        ws = _DeviceWorkspace(torch.device("cuda", idx))
-        _WORKSPACES[idx] = ws
+        ws = _DeviceWorkspace(dev)
+        _WORKSPACES[key] = ws
     return ws
 
 
@@ -202,7 +207,7 @@ def _build_index_row_id_map(
     output_tokens: int,
     ws: _DeviceWorkspace,
     stream: int,
-) -> torch.Tensor:
+) -> Optional[torch.Tensor]:
     # pylint: disable=import-outside-toplevel
     from transformer_engine.common.CuTeDSL.permutation import (
         get_compiled_index_multi_cta,
@@ -226,6 +231,11 @@ def _build_index_row_id_map(
             stream,
         )
     else:
+        if torch.cuda.is_current_stream_capturing():
+            # Multi-CTA 11-bit histogram covers experts 0..1023 + -1 and signals
+            # overflow via status_i32[0], which cannot be host-checked during
+            # graph capture; defer >8192-route captures to native DeviceRadixSort.
+            return None
         tile = 2048
         num_ctas = (num_routes + tile - 1) // tile
         hist_len = (_IDX_MAX_SUPPORTED_EXPERTS + 1) * num_ctas
@@ -237,6 +247,7 @@ def _build_index_row_id_map(
                 (num_routes, torch.int32),
             )
         )
+        ws.status_i32[0].zero_()
         fn = get_compiled_index_multi_cta(False)
         fn(
             idx_contig.view(-1),
@@ -253,6 +264,11 @@ def _build_index_row_id_map(
             num_ctas,
             stream,
         )
+        # Unlike mask_map, te_moe::permute_index_map does not receive num_experts,
+        # so the >8192-route 11-bit multi-CTA path reads status_i32[0] (1 D2H int32
+        # sync) to verify no key fell outside {-1} U [0, 1023] before consuming row_id_map.
+        if int(ws.status_i32[0].item()) != 0:
+            return None
     return row_id_map
 
 
@@ -373,6 +389,8 @@ def try_moe_permute_index_map_fwd(
         ws = _get_ws(inp_c.device)
         stream = torch.cuda.current_stream(inp_c.device).cuda_stream
         row_id_map = _build_index_row_id_map(index, num_tokens, top_k, output_tokens, ws, stream)
+        if row_id_map is None:
+            return None
 
         output = torch.empty((output_tokens, hidden_size), dtype=inp_c.dtype, device=inp_c.device)
         if output_tokens > 0 and hidden_size > 0:
@@ -1283,49 +1301,49 @@ class _FusedPermuteQuantizeIndexMapFunc(torch.autograd.Function):
                 row_id_map = _build_index_row_id_map(
                     idx_c, num_tokens, top_k, output_tokens, ws, stream
                 )
-
-                out_u8 = torch.empty(
-                    (output_tokens, hidden_size), dtype=torch.uint8, device=inp_c.device
-                )
-                scale_shape = quantizer.get_scale_shape(
-                    (output_tokens, hidden_size), columnwise=False
-                )
-                scale_u8 = torch.zeros(scale_shape, dtype=torch.uint8, device=inp_c.device)
-
-                if output_tokens > 0 and hidden_size > 0:
-                    num_sc = hidden_size // 32
-                    pad_sc = scale_shape[1]
-                    fn_pq = get_compiled_permute_quantize_mxfp8(
-                        _TORCH_TO_STR[inp_c.dtype],
-                        _FP8_DTYPE_TO_STR[quantizer.dtype],
-                        "float32",
-                        "int64",
-                        True,
-                        False,
-                        False,
-                        quantizer.optimize_for_gemm,
+                if row_id_map is not None:
+                    out_u8 = torch.empty(
+                        (output_tokens, hidden_size), dtype=torch.uint8, device=inp_c.device
                     )
-                    fn_pq(
-                        inp_c,
-                        row_id_map,
-                        ws.dummy_2d(torch.float32),
-                        ws.dummy_1d(torch.int64),
-                        out_u8.view(-1),
-                        scale_u8.view(-1),
-                        ws.dummy_1d(torch.float32),
-                        num_tokens,
-                        top_k,
-                        hidden_size,
-                        num_sc,
-                        pad_sc,
-                        (pad_sc + 127) // 128,
-                        stream,
+                    scale_shape = quantizer.get_scale_shape(
+                        (output_tokens, hidden_size), columnwise=False
                     )
-                q_out = _wrap_mxfp8_output(
-                    out_u8, scale_u8, inp_c.dtype, quantizer, requires_grad=False
-                )
-                ctx.save_for_backward(row_id_map)
-                return q_out, row_id_map
+                    scale_u8 = torch.zeros(scale_shape, dtype=torch.uint8, device=inp_c.device)
+
+                    if output_tokens > 0 and hidden_size > 0:
+                        num_sc = hidden_size // 32
+                        pad_sc = scale_shape[1]
+                        fn_pq = get_compiled_permute_quantize_mxfp8(
+                            _TORCH_TO_STR[inp_c.dtype],
+                            _FP8_DTYPE_TO_STR[quantizer.dtype],
+                            "float32",
+                            "int64",
+                            True,
+                            False,
+                            False,
+                            quantizer.optimize_for_gemm,
+                        )
+                        fn_pq(
+                            inp_c,
+                            row_id_map,
+                            ws.dummy_2d(torch.float32),
+                            ws.dummy_1d(torch.int64),
+                            out_u8.view(-1),
+                            scale_u8.view(-1),
+                            ws.dummy_1d(torch.float32),
+                            num_tokens,
+                            top_k,
+                            hidden_size,
+                            num_sc,
+                            pad_sc,
+                            (pad_sc + 127) // 128,
+                            stream,
+                        )
+                    q_out = _wrap_mxfp8_output(
+                        out_u8, scale_u8, inp_c.dtype, quantizer, requires_grad=False
+                    )
+                    ctx.save_for_backward(row_id_map)
+                    return q_out, row_id_map
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 report_coop_fallback(f"fused index_map MXFP8 failed: {exc}")
 

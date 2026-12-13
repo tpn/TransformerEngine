@@ -19,6 +19,10 @@ import cuda.coop.cutlass as coop
 
 from transformer_engine.common.CuTeDSL.coop_utils import get_cute_compile_options
 
+_HAS_HISTOGRAM_COMPOSITE = hasattr(coop, "histogram_init") and hasattr(
+    coop, "histogram_composite"
+)
+
 
 def _unwrap_tvm_ffi(compiled):
     """Extract the underlying TVM-FFI callable to avoid Python wrapper overhead at launch."""
@@ -276,12 +280,12 @@ def get_compiled_aligned_pad_offsets(counts_dtype_str: str):
 # 3. Cooperative Index-Map Metadata (map_type="index")
 # ======================================================================================
 
-# Single-CTA path for N_routes <= 8192: 1 launch using coop.load + coop.radix_sort_pairs.
+# Single-CTA path for N_routes <= 8192: 1 launch using coop.load + 32-bit coop.radix_sort_pairs.
 _IDX_SINGLE_BLOCK = 512
 _IDX_SINGLE_IPT = 16
 _IDX_SINGLE_TILE = _IDX_SINGLE_BLOCK * _IDX_SINGLE_IPT  # 8192
 _IDX_MAX_EXPERT = (
-    1023  # bins 0..1022 for non-negative experts, 1023 for -1, 1024 for OOB
+    1024  # multi-CTA bins 0..1023 for non-negative experts, 1024 for -1, 1025 for OOB
 )
 
 
@@ -295,7 +299,14 @@ def _index_row_id_map_single_cta_kernel(
     num_routes: Int32,
     num_out_tokens: Int32,
 ):
-    """Single-CTA cooperative index-map builder for num_routes <= 4096."""
+    """Single-CTA cooperative index-map builder for num_routes <= 8192.
+
+    Sorts full-width unsigned 32-bit keys identically to native
+    ``nvte_device_radix_sort_pairs`` so arbitrary non-negative expert IDs,
+    large positive capacity-drop sentinels, and negative EP rank-mask sentinels
+    (e.g. ``-1 == 0xFFFFFFFF``) preserve exact ordering without overflow.
+    """
+    _ = mOverflow
     tidx, _, _ = cute.arch.thread_idx()
     block = coop.this_block()
 
@@ -304,7 +315,7 @@ def _index_row_id_map_single_cta_kernel(
         mIndices.iterator,
         items_per_thread=_IDX_SINGLE_IPT,
         valid_items=num_routes,
-        oob_default=-2,
+        oob_default=-1,
     )
 
     r_raw = cute.make_rmem_tensor((_IDX_SINGLE_IPT,), dtype=Int32)
@@ -312,34 +323,22 @@ def _index_row_id_map_single_cta_kernel(
 
     r_ukeys = cute.make_rmem_tensor((_IDX_SINGLE_IPT,), dtype=Uint32)
     r_routes = cute.make_rmem_tensor((_IDX_SINGLE_IPT,), dtype=Int32)
-    had_overflow = Int32(0)
 
     for i in cutlass.range_constexpr(_IDX_SINGLE_IPT):
         route_idx = tidx * Int32(_IDX_SINGLE_IPT) + Int32(i)
         r_routes[i] = route_idx
         if route_idx < num_routes:
-            k = r_raw[i]
-            if k >= Int32(0) and k < Int32(_IDX_MAX_EXPERT):
-                r_ukeys[i] = Uint32(k)
-            elif k < Int32(0):
-                # Negative sentinels (-1) sort after all valid non-negative experts.
-                r_ukeys[i] = Uint32(_IDX_MAX_EXPERT)
-            else:
-                had_overflow = Int32(1)
-                r_ukeys[i] = Uint32(_IDX_MAX_EXPERT)
+            r_ukeys[i] = Uint32(r_raw[i])
         else:
-            # Tail OOB slots sort strictly after valid -1 sentinels.
-            r_ukeys[i] = Uint32(_IDX_MAX_EXPERT + 1)
-
-    if had_overflow != Int32(0):
-        _atomic_or_one_i32(mOverflow.iterator)
+            # Stable radix sort keeps valid routes (route_idx < num_routes,
+            # including valid -1 == 0xFFFFFFFF) strictly ahead of OOB padding.
+            r_ukeys[i] = Uint32(0xFFFFFFFF)
 
     td_ukeys = coop.ThreadData.from_register_tensor(r_ukeys)
     td_routes = coop.ThreadData.from_register_tensor(r_routes)
 
-    # 11 bits covers 0..1024 in two fast shared-memory radix passes.
     _sorted_keys, sorted_routes = coop.radix_sort_pairs(
-        block, td_ukeys, td_routes, begin_bit=0, end_bit=11
+        block, td_ukeys, td_routes, begin_bit=0, end_bit=32
     )
 
     r_sorted_routes = cute.make_rmem_tensor((_IDX_SINGLE_IPT,), dtype=Int32)
@@ -538,12 +537,13 @@ def _index_stage3_scatter_rank8_kernel(
             mRowIdMap[src_k * num_tokens + src_token] = dst_val
 
 
-# Multi-CTA 11-bit coop.histogram_init/composite + coop.radix_sort_pairs path (<=1023 experts + -1)
+# Multi-CTA 11-bit coop.histogram + coop.radix_sort_pairs path (<=1024 experts: 0..1023 + -1)
 _IDX_MULTI_BLOCK = 256
 _IDX_MULTI_IPT = 8
 _IDX_MULTI_TILE = _IDX_MULTI_BLOCK * _IDX_MULTI_IPT  # 2048
-_IDX_MULTI_ACTIVE_BINS = 1024  # 0..1022 experts, 1023 for -1
-_IDX_MULTI_HIST_BINS = 1025  # +1 sentinel bin (1024) for tail OOB items
+_IDX_MULTI_ACTIVE_BINS = 1025  # 0..1023 experts, 1024 for -1
+_IDX_MULTI_HIST_BINS = 1026  # +1 sentinel bin (1025) for tail OOB items
+_IDX_MULTI_BPT = (_IDX_MULTI_HIST_BINS + _IDX_MULTI_BLOCK - 1) // _IDX_MULTI_BLOCK  # 5
 
 
 @cute.kernel
@@ -555,8 +555,9 @@ def _index_stage1_hist_sort11_kernel(
     mOverflow: cute.Tensor,
     num_routes: Int32,
     num_ctas: Int32,
+    USE_HIST_COMPOSITE: cutlass.Constexpr[bool],
 ):
-    """Multi-CTA Stage 1 using coop.histogram_init/composite (bins=1025) + radix_sort_pairs."""
+    """Multi-CTA Stage 1 using coop histogram (bins=1026) + 11-bit radix_sort_pairs."""
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     block = coop.this_block()
@@ -571,7 +572,8 @@ def _index_stage1_hist_sort11_kernel(
     storage = cutlass.memory.SmemAllocator().allocate(SharedStorage)
     s_counts = storage.counts.get_tensor(cute.make_layout((_IDX_MULTI_HIST_BINS,)))
     s_prefix = storage.prefix.get_tensor(cute.make_layout((_IDX_MULTI_ACTIVE_BINS,)))
-    coop.histogram_init(block, s_counts)
+    if cutlass.const_expr(USE_HIST_COMPOSITE):
+        coop.histogram_init(block, s_counts)
 
     tile_offset = bidx * Int32(_IDX_MULTI_TILE)
     rem = num_routes - tile_offset
@@ -601,13 +603,13 @@ def _index_stage1_hist_sort11_kernel(
             k = r_raw[i]
             if k >= Int32(0) and k < Int32(_IDX_MAX_EXPERT):
                 r_bins[i] = Uint32(k)
-            elif k < Int32(0):
+            elif k == Int32(-1):
                 r_bins[i] = Uint32(_IDX_MAX_EXPERT)
             else:
                 had_overflow = Int32(1)
                 r_bins[i] = Uint32(_IDX_MAX_EXPERT)
         else:
-            # Sentinel bin 1024 absorbs all padded OOB items per coop.histogram contract.
+            # Sentinel bin 1025 absorbs all padded OOB items per coop.histogram contract.
             r_bins[i] = Uint32(_IDX_MULTI_ACTIVE_BINS)
 
     if had_overflow != Int32(0):
@@ -616,22 +618,43 @@ def _index_stage1_hist_sort11_kernel(
     td_bins = coop.ThreadData.from_register_tensor(r_bins)
     td_routes = coop.ThreadData.from_register_tensor(r_routes)
 
-    # Accumulate directly into shared counters s_counts (synchronizes on return).
-    coop.histogram_composite(block, td_bins, s_counts)
-    for j in cutlass.range_constexpr(4):
+    if cutlass.const_expr(USE_HIST_COMPOSITE):
+        coop.histogram_composite(block, td_bins, s_counts)
+    else:
+        tile_c = coop.histogram(
+            block,
+            td_bins,
+            bins=_IDX_MULTI_HIST_BINS,
+            bins_per_thread=_IDX_MULTI_BPT,
+            algorithm="atomic",
+        )
+        for j in cutlass.range_constexpr(_IDX_MULTI_BPT):
+            b_s = tidx + Int32(j * _IDX_MULTI_BLOCK)
+            if b_s < Int32(_IDX_MULTI_HIST_BINS):
+                s_counts[b_s] = tile_c[j]
+        cute.arch.sync_threads()
+
+    for j in cutlass.range_constexpr(_IDX_MULTI_BPT):
         b = tidx + Int32(j * _IDX_MULTI_BLOCK)
-        mHist[b * num_ctas + bidx] = s_counts[b]
+        if b < Int32(_IDX_MULTI_ACTIVE_BINS):
+            mHist[b * num_ctas + bidx] = s_counts[b]
 
     # Compute blocked intra-CTA bin prefix sum so s_pos - s_prefix[b] gives exact intra-CTA rank.
-    r_blk_counts = cute.make_rmem_tensor((4,), dtype=Int32)
-    for j in cutlass.range_constexpr(4):
-        r_blk_counts[j] = s_counts[tidx * Int32(4) + Int32(j)]
+    r_blk_counts = cute.make_rmem_tensor((_IDX_MULTI_BPT,), dtype=Int32)
+    for j in cutlass.range_constexpr(_IDX_MULTI_BPT):
+        b_blk = tidx * Int32(_IDX_MULTI_BPT) + Int32(j)
+        c_val = Int32(0)
+        if b_blk < Int32(_IDX_MULTI_ACTIVE_BINS):
+            c_val = s_counts[b_blk]
+        r_blk_counts[j] = c_val
     td_blk_counts = coop.ThreadData.from_register_tensor(r_blk_counts)
     td_blk_prefix = coop.exclusive_sum(block, td_blk_counts)
-    r_blk_prefix = cute.make_rmem_tensor((4,), dtype=Int32)
+    r_blk_prefix = cute.make_rmem_tensor((_IDX_MULTI_BPT,), dtype=Int32)
     r_blk_prefix.store(td_blk_prefix.to_tensor_ssa(like=r_blk_prefix))
-    for j in cutlass.range_constexpr(4):
-        s_prefix[tidx * Int32(4) + Int32(j)] = r_blk_prefix[j]
+    for j in cutlass.range_constexpr(_IDX_MULTI_BPT):
+        b_blk = tidx * Int32(_IDX_MULTI_BPT) + Int32(j)
+        if b_blk < Int32(_IDX_MULTI_ACTIVE_BINS):
+            s_prefix[b_blk] = r_blk_prefix[j]
     cute.arch.sync_threads()
 
     sorted_bins, sorted_routes = coop.radix_sort_pairs(
@@ -649,7 +672,7 @@ def _index_stage1_hist_sort11_kernel(
         intra = Int32(0)
         if s_pos < valid and b_i32 < Int32(_IDX_MULTI_ACTIVE_BINS):
             intra = s_pos - s_prefix[b_i32]
-        # Pack (bin << 16) | intra_offset (intra < 2048, bin < 1024).
+        # Pack (bin << 16) | intra_offset (intra < 2048, bin <= 1024).
         r_pack[i] = (b_i32 << Int32(16)) | (intra & Int32(0xFFFF))
 
     td_pack = coop.ThreadData.from_register_tensor(r_pack)
@@ -688,9 +711,10 @@ def _index_stage3_scatter_sort11_kernel(
     storage = cutlass.memory.SmemAllocator().allocate(SharedStorage)
     s_base = storage.base.get_tensor(cute.make_layout((_IDX_MULTI_ACTIVE_BINS,)))
 
-    for j in cutlass.range_constexpr(4):
+    for j in cutlass.range_constexpr(_IDX_MULTI_BPT):
         b = tidx + Int32(j * _IDX_MULTI_BLOCK)
-        s_base[b] = mBase[b * num_ctas + bidx]
+        if b < Int32(_IDX_MULTI_ACTIVE_BINS):
+            s_base[b] = mBase[b * num_ctas + bidx]
     cute.arch.sync_threads()
 
     tile_offset = bidx * Int32(_IDX_MULTI_TILE)
@@ -745,48 +769,61 @@ def _launch_index_multi_rank8(
     ).launch(grid=(num_ctas, 1, 1), block=256, stream=stream)
 
 
-@cute.jit
-def _launch_index_multi_sort11(
-    mIndices: cute.Tensor,
-    mRowIdMap: cute.Tensor,
-    mHist: cute.Tensor,
-    mBase: cute.Tensor,
-    mSortedRoute: cute.Tensor,
-    mSortedPack: cute.Tensor,
-    mOverflow: cute.Tensor,
-    num_tokens: Int32,
-    top_k: Int32,
-    num_routes: Int32,
-    num_out_tokens: Int32,
-    num_ctas: Int32,
-    stream: CUstream,
-):
-    _index_stage1_hist_sort11_kernel(
-        mIndices, mHist, mSortedRoute, mSortedPack, mOverflow, num_routes, num_ctas
-    ).launch(grid=(num_ctas, 1, 1), block=_IDX_MULTI_BLOCK, stream=stream)
-    _block_exclusive_scan_multi_tile_kernel(
-        mHist, mBase, mOverflow, Int32(_IDX_MULTI_ACTIVE_BINS) * num_ctas, 1
-    ).launch(grid=(1, 1, 1), block=_SCAN_BLOCK, stream=stream)
-    _index_stage3_scatter_sort11_kernel(
-        mSortedRoute,
-        mSortedPack,
-        mBase,
-        mRowIdMap,
-        num_tokens,
-        top_k,
-        num_routes,
-        num_out_tokens,
-        num_ctas,
-    ).launch(grid=(num_ctas, 1, 1), block=_IDX_MULTI_BLOCK, stream=stream)
+def _build_index_multi_sort11_launcher(use_hist_composite: bool):
+    @cute.jit
+    def _launch_index_multi_sort11(
+        mIndices: cute.Tensor,
+        mRowIdMap: cute.Tensor,
+        mHist: cute.Tensor,
+        mBase: cute.Tensor,
+        mSortedRoute: cute.Tensor,
+        mSortedPack: cute.Tensor,
+        mOverflow: cute.Tensor,
+        num_tokens: Int32,
+        top_k: Int32,
+        num_routes: Int32,
+        num_out_tokens: Int32,
+        num_ctas: Int32,
+        stream: CUstream,
+    ):
+        _index_stage1_hist_sort11_kernel(
+            mIndices,
+            mHist,
+            mSortedRoute,
+            mSortedPack,
+            mOverflow,
+            num_routes,
+            num_ctas,
+            use_hist_composite,
+        ).launch(grid=(num_ctas, 1, 1), block=_IDX_MULTI_BLOCK, stream=stream)
+        _block_exclusive_scan_multi_tile_kernel(
+            mHist, mBase, mOverflow, Int32(_IDX_MULTI_ACTIVE_BINS) * num_ctas, 1
+        ).launch(grid=(1, 1, 1), block=_SCAN_BLOCK, stream=stream)
+        _index_stage3_scatter_sort11_kernel(
+            mSortedRoute,
+            mSortedPack,
+            mBase,
+            mRowIdMap,
+            num_tokens,
+            top_k,
+            num_routes,
+            num_out_tokens,
+            num_ctas,
+        ).launch(grid=(num_ctas, 1, 1), block=_IDX_MULTI_BLOCK, stream=stream)
+
+    return _launch_index_multi_sort11
 
 
-@functools.lru_cache(maxsize=4)
-def get_compiled_index_multi_cta(use_rank8: bool = False):
-    """Compile and cache the multi-CTA cooperative index-map pipeline."""
+@functools.lru_cache(maxsize=8)
+def _get_compiled_index_multi_cta_cached(use_rank8: bool, use_hist_composite: bool):
     r_sym = cute.sym_int32()
     h_sym = cute.sym_int32()
     o_sym = cute.sym_int32()
-    launcher = _launch_index_multi_rank8 if use_rank8 else _launch_index_multi_sort11
+    launcher = (
+        _launch_index_multi_rank8
+        if use_rank8
+        else _build_index_multi_sort11_launcher(use_hist_composite)
+    )
     compiled = cute.compile(
         launcher,
         _fake_1d(Int32, r_sym, 4),
@@ -805,6 +842,19 @@ def get_compiled_index_multi_cta(use_rank8: bool = False):
         options=get_cute_compile_options(),
     )
     return _unwrap_tvm_ffi(compiled)
+
+
+def get_compiled_index_multi_cta(
+    use_rank8: bool = False,
+    use_hist_composite: bool | None = None,
+):
+    """Compile and cache the multi-CTA cooperative index-map pipeline."""
+    use_hc = (
+        bool(_HAS_HISTOGRAM_COMPOSITE)
+        if use_hist_composite is None
+        else bool(use_hist_composite)
+    )
+    return _get_compiled_index_multi_cta_cached(bool(use_rank8), use_hc)
 
 
 # ======================================================================================
